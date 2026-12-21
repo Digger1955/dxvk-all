@@ -596,9 +596,6 @@ namespace dxvk {
     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource))
       return;
 
-    this->prepareImage(dstImage, vk::makeSubresourceRange(dstSubresource));
-    this->prepareImage(srcImage, vk::makeSubresourceRange(srcSubresource));
-
     bool useFb = dstSubresource.aspectMask != srcSubresource.aspectMask;
 
     if (m_device->perfHints().preferFbDepthStencilCopy) {
@@ -3819,51 +3816,40 @@ namespace dxvk {
           VkDeviceSize          bufferOffset,
           VkDeviceSize          bufferRowAlignment,
           VkDeviceSize          bufferSliceAlignment) {
-    DxvkCmdBuffer cmdBuffer = DxvkCmdBuffer::InitBuffer;
-
     VkDeviceSize dataSize = imageSubresource.layerCount * util::computeImageDataSize(
       image->info().format, imageExtent, imageSubresource.aspectMask);
 
     // We may copy to only one aspect at a time, but pipeline
     // barriers need to have all available aspect bits set
     auto dstFormatInfo = image->formatInfo();
+    auto dstLayout = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
-    auto dstSubresource = imageSubresource;
+    auto dstSubresource = vk::makeSubresourceRange(imageSubresource);
     dstSubresource.aspectMask = dstFormatInfo->aspectMask;
 
-    if (!prepareOutOfOrderTransfer(buffer, bufferOffset, dataSize, DxvkAccess::Read)
-     || !prepareOutOfOrderTransfer(image, DxvkAccess::Write)) {
-      spillRenderPass(true);
-      prepareImage(image, vk::makeSubresourceRange(imageSubresource));
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
+    accessBatch.emplace_back(*buffer, bufferOffset, dataSize,
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
-      flushPendingAccesses(*image, dstSubresource, imageOffset, imageExtent, DxvkAccess::Write);
-      flushPendingAccesses(*buffer, bufferOffset, dataSize, DxvkAccess::Read);
-
-      cmdBuffer = DxvkCmdBuffer::ExecBuffer;
-    }
-
-    auto bufferSlice = buffer->getSliceHandle(bufferOffset, dataSize);
-
-    // Initialize the image if the entire subresource is covered
-    VkImageLayout dstImageLayoutTransfer = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-    addImageLayoutTransition(*image, vk::makeSubresourceRange(dstSubresource), dstImageLayoutTransfer,
+    auto& imageAccess = accessBatch.emplace_back(*image, dstSubresource, dstLayout,
       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
       image->isFullSubresource(imageSubresource, imageExtent));
-    flushImageLayoutTransitions(cmdBuffer);
+    imageAccess.imageOffset = imageOffset;
+    imageAccess.imageExtent = imageExtent;
+
+    DxvkCmdBuffer cmdBuffer = prepareOutOfOrderTransfer(DxvkCmdBuffer::InitBuffer,
+      accessBatch.size(), accessBatch.data());
+
+    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer)
+      spillRenderPass(true);
+
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
+
+    auto bufferSlice = buffer->getSliceInfo(bufferOffset, dataSize);
 
     copyImageBufferData<true>(cmdBuffer,
-      image, imageSubresource, imageOffset, imageExtent, dstImageLayoutTransfer,
+      image, imageSubresource, imageOffset, imageExtent, dstLayout,
       bufferSlice, bufferRowAlignment, bufferSliceAlignment);
-
-    accessImageRegion(cmdBuffer, *image, dstSubresource, imageOffset, imageExtent, dstImageLayoutTransfer,
-      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, DxvkAccessOp::None);
-
-    accessBuffer(cmdBuffer, *buffer, bufferOffset, dataSize,
-      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, DxvkAccessOp::None);
-
-    m_cmd->track(image, DxvkAccess::Write);
-    m_cmd->track(buffer, DxvkAccess::Read);
   }
 
 
@@ -3879,10 +3865,6 @@ namespace dxvk {
           VkFormat              bufferFormat) {
     this->spillRenderPass(true);
     this->invalidateState();
-
-    this->prepareImage(image, vk::makeSubresourceRange(imageSubresource));
-
-    flushPendingAccesses(*image, vk::makeSubresourceRange(imageSubresource), DxvkAccess::Write);
 
     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
       const char* dstName = image->info().debugName;
@@ -3930,8 +3912,6 @@ namespace dxvk {
     Rc<DxvkBufferView> bufferView = buffer->createView(bufferViewInfo);
     VkBufferView bufferViewHandle = bufferView->handle();
 
-    flushPendingAccesses(*bufferView, DxvkAccess::Read);
-
     // Create image view to render to
     bool discard = image->isFullSubresource(imageSubresource, imageExtent);
     bool isDepthStencil = imageSubresource.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -3970,14 +3950,18 @@ namespace dxvk {
       ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
       : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
-    addImageLayoutTransition(*image, vk::makeSubresourceRange(imageSubresource),
-      imageLayout, stages, access, discard);
-    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
+    accessBatch.emplace_back(*bufferView,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT);
+    accessBatch.emplace_back(*imageView, stages, access, discard);
+
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
     // Bind image for rendering
     VkRenderingAttachmentInfo attachment = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     attachment.imageView = imageView->handle();
-    attachment.imageLayout = imageLayout;
+    attachment.imageLayout = imageView->getLayout();
     attachment.loadOp = discard
       ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
       : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -4100,19 +4084,8 @@ namespace dxvk {
 
     m_cmd->cmdEndRendering();
 
-    accessImage(DxvkCmdBuffer::ExecBuffer,
-      *image, vk::makeSubresourceRange(imageSubresource),
-      imageLayout, stages, access, DxvkAccessOp::None);
-
-    accessBuffer(DxvkCmdBuffer::ExecBuffer, *bufferView,
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-      VK_ACCESS_2_SHADER_READ_BIT, DxvkAccessOp::None);
-
     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
       m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
-
-    m_cmd->track(image, DxvkAccess::Write);
-    m_cmd->track(buffer, DxvkAccess::Read);
   }
 
 
@@ -4614,27 +4587,31 @@ namespace dxvk {
       + dstSubresource.layerCount - overlapSubresourceRange.baseArrayLayer;
     overlapSubresourceRange.levelCount = 1u;
 
-    flushPendingAccesses(*dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Write);
-    flushPendingAccesses(*srcImage, srcSubresource, srcOffset, extent, DxvkAccess::Read);
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
 
     VkImageLayout dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
     if (hasOvelap) {
-      addImageLayoutTransition(*dstImage, overlapSubresourceRange, dstImageLayout,
+      accessBatch.emplace_back(*dstImage, overlapSubresourceRange, dstImageLayout,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, false);
     } else {
       dstImageLayout = dstImage->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
       srcImageLayout = srcImage->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
-      addImageLayoutTransition(*dstImage, dstSubresourceRange, dstImageLayout,
+      auto& dstAccess = accessBatch.emplace_back(*dstImage, dstSubresourceRange, dstImageLayout,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
         dstImage->isFullSubresource(dstSubresource, extent));
-      addImageLayoutTransition(*srcImage, srcSubresourceRange, srcImageLayout,
+      dstAccess.imageOffset = srcOffset;
+      dstAccess.imageExtent = extent;
+
+      auto& srcAccess = accessBatch.emplace_back(*srcImage, srcSubresourceRange, srcImageLayout,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+      srcAccess.imageOffset = srcOffset;
+      srcAccess.imageExtent = extent;
     }
 
-    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
     for (auto aspects = dstSubresource.aspectMask; aspects; ) {
       auto aspect = vk::getNextAspect(aspects);
@@ -4668,22 +4645,9 @@ namespace dxvk {
 
       m_cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
     }
-
-    if (hasOvelap) {
-      accessImage(DxvkCmdBuffer::ExecBuffer, *dstImage, overlapSubresourceRange, dstImageLayout,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, DxvkAccessOp::None);
-    } else {
-      accessImageRegion(DxvkCmdBuffer::ExecBuffer, *dstImage, dstSubresource, dstOffset, extent, dstImageLayout,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, DxvkAccessOp::None);
-      accessImageRegion(DxvkCmdBuffer::ExecBuffer, *srcImage, srcSubresource, srcOffset, extent, srcImageLayout,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, DxvkAccessOp::None);
-    }
-
-    m_cmd->track(dstImage, DxvkAccess::Write);
-    m_cmd->track(srcImage, DxvkAccess::Read);
   }
 
-  
+
   void DxvkContext::copyImageFb(
     const Rc<DxvkImage>&        dstImage,
           VkImageSubresourceLayers dstSubresource,
@@ -4735,9 +4699,6 @@ namespace dxvk {
     auto dstSubresourceRange = vk::makeSubresourceRange(dstSubresource);
     auto srcSubresourceRange = vk::makeSubresourceRange(srcSubresource);
 
-    flushPendingAccesses(*dstImage, dstSubresourceRange, DxvkAccess::Write);
-    flushPendingAccesses(*srcImage, srcSubresourceRange, DxvkAccess::Read);
-
     // Flag used to determine whether we can do an UNDEFINED transition    
     bool doDiscard = dstImage->isFullSubresource(dstSubresource, extent);
 
@@ -4769,11 +4730,12 @@ namespace dxvk {
       ? srcImage->pickLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       : srcImage->pickLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
-    addImageLayoutTransition(*srcImage, srcSubresourceRange, srcLayout,
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
-    addImageLayoutTransition(*dstImage, dstSubresourceRange, dstLayout,
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
+    accessBatch.emplace_back(*dstImage, dstSubresourceRange, dstLayout,
       dstStages, dstAccess, doDiscard);
-    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+    accessBatch.emplace_back(*srcImage, srcSubresourceRange, srcLayout,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
     // Create source and destination image views
     DxvkMetaCopyViews views(
@@ -4878,18 +4840,8 @@ namespace dxvk {
     m_cmd->cmdDraw(3, dstSubresource.layerCount, 0, 0);
     m_cmd->cmdEndRendering();
 
-    accessImage(DxvkCmdBuffer::ExecBuffer, *srcImage, srcSubresourceRange,
-      srcLayout, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-      VK_ACCESS_2_SHADER_READ_BIT, DxvkAccessOp::None);
-
-    accessImage(DxvkCmdBuffer::ExecBuffer, *dstImage, dstSubresourceRange,
-      dstLayout, dstStages, dstAccess, DxvkAccessOp::None);
-
     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
       m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
-
-    m_cmd->track(dstImage, DxvkAccess::Write);
-    m_cmd->track(srcImage, DxvkAccess::Read);
   }
 
 
@@ -7100,6 +7052,13 @@ namespace dxvk {
     if (flushClears && findOverlappingDeferredClear(image, image->getAvailableSubresources()))
       this->spillRenderPass(false);
 
+    // If the image is not in its defaul layout due to per-subresource
+    // tracking, make sure that it is.
+    transitionImageLayout(DxvkCmdBuffer::ExecBuffer,
+      *image, subresources, image->info().stages, image->info().access,
+      image->info().layout, image->info().stages, image->info().access, false);
+    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+
     // All images are in their default layout for suspended passes
     if (!m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
       return;
@@ -8711,6 +8670,212 @@ namespace dxvk {
   }
 
 
+  void DxvkContext::transitionImageLayout(
+          DxvkCmdBuffer             cmdBuffer,
+          DxvkImage&                image,
+    const VkImageSubresourceRange&  subresources,
+          VkPipelineStageFlags2     srcStages,
+          VkAccessFlags2            srcAccess,
+          VkImageLayout             dstLayout,
+          VkPipelineStageFlags2     dstStages,
+          VkAccessFlags2            dstAccess,
+          bool                      discard) {
+    // If all subresources are in the correct layout, we don't need to do anything.
+    // If we're discarding a render target, re-initialize the image since doing so
+    // may lead to more efficient compression in some cases.
+    VkImageLayout srcLayout = image.queryLayout(subresources);
+
+    VkImageUsageFlags rtUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                              | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+    if (discard && (image.info().usage & rtUsage))
+      srcLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (srcLayout == dstLayout)
+      return;
+
+    if (srcLayout == VK_IMAGE_LAYOUT_MAX_ENUM) {
+      VkImageAspectFlags aspects = subresources.aspectMask;
+      VkImageSubresource subresource = { };
+
+      while (aspects) {
+        subresource.aspectMask = vk::getNextAspect(aspects);
+        subresource.mipLevel = subresources.baseMipLevel;
+
+        for (uint32_t m = 0u; m < subresources.levelCount; m++) {
+          subresource.arrayLayer = subresources.baseArrayLayer;
+
+          for (uint32_t l = 0u; l < subresources.layerCount; l++) {
+            srcLayout = image.queryLayout(subresource);
+
+            if (srcLayout != dstLayout) {
+              addImageLayoutTransition(image, vk::makeSubresourceRange(subresource),
+                srcLayout, srcStages, srcAccess,
+                dstLayout, dstStages, dstAccess);
+            }
+
+            subresource.arrayLayer += 1u;
+          }
+
+          subresource.mipLevel += 1u;
+        }
+      }
+    } else {
+      addImageLayoutTransition(image, subresources,
+        srcLayout, srcStages, srcAccess,
+        dstLayout, dstStages, dstAccess);
+    }
+
+    image.trackLayout(subresources, dstLayout);
+  }
+
+
+  void DxvkContext::acquireResources(
+          DxvkCmdBuffer             cmdBuffer,
+          size_t                    count,
+    const DxvkResourceAccess*       batch,
+          bool                      flushClears) {
+    if (cmdBuffer == DxvkCmdBuffer::InitBuffer)
+      cmdBuffer = DxvkCmdBuffer::InitBarriers;
+    else if (cmdBuffer == DxvkCmdBuffer::SdmaBuffer)
+      cmdBuffer = DxvkCmdBuffer::SdmaBarriers;
+
+    // Flush any barriers affecting the resources
+    bool needsFlush = cmdBuffer != DxvkCmdBuffer::ExecBuffer;
+
+    VkPipelineStageFlags2 srcStages = 0u;
+    VkPipelineStageFlags2 dstStages = 0u;
+
+    VkAccessFlags2 srcAccess = 0u;
+    VkAccessFlags2 dstAccess = 0u;
+
+    for (size_t i = 0u; i < count; i++) {
+      const auto& e = batch[i];
+
+      DxvkAccess access = (e.access & vk::AccessWriteMask)
+        ? DxvkAccess::Write
+        : DxvkAccess::Read;
+
+      if (e.buffer) {
+        if (!needsFlush) {
+          needsFlush = resourceHasAccess(*e.buffer, e.bufferOffset, e.bufferSize,
+            DxvkAccess::Write, DxvkAccessOp::None);
+
+          if (!needsFlush && (e.access & vk::AccessWriteMask)) {
+            needsFlush = resourceHasAccess(*e.buffer, e.bufferOffset, e.bufferSize,
+              DxvkAccess::Read, DxvkAccessOp::None);
+          }
+        }
+
+        if (unlikely(e.stages & ~e.buffer->info().stages)
+         || unlikely(e.access & ~e.buffer->info().access)) {
+          srcStages |= e.buffer->info().stages;
+          srcAccess |= e.buffer->info().access;
+          dstStages |= e.stages;
+          dstAccess |= e.access;
+        }
+
+        m_cmd->track(e.buffer, access);
+      } else if (e.image) {
+        // Ensure that images are not affected by legacy
+        // layout tracking, and have no pending clears etc.
+        if (cmdBuffer == DxvkCmdBuffer::ExecBuffer)
+          prepareImage(e.image, e.imageSubresources, flushClears);
+
+        if (!needsFlush) {
+          if (!e.imageExtent.width) {
+            if (!needsFlush) {
+              needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
+                DxvkAccess::Write, DxvkAccessOp::None);
+
+              if (!needsFlush && (e.access & vk::AccessWriteMask)) {
+                needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
+                  DxvkAccess::Read, DxvkAccessOp::None);
+              }
+            }
+          } else {
+            VkImageSubresourceLayers layers = vk::pickSubresourceLayers(e.imageSubresources, 0u);
+
+            needsFlush = resourceHasAccess(*e.image, layers,
+              e.imageOffset, e.imageExtent, DxvkAccess::Write, DxvkAccessOp::None);
+
+            if (!needsFlush && (e.access & vk::AccessWriteMask)) {
+              needsFlush = resourceHasAccess(*e.image, layers,
+                e.imageOffset, e.imageExtent, DxvkAccess::Read, DxvkAccessOp::None);
+            }
+          }
+        }
+
+        if (unlikely(e.stages & ~e.image->info().stages)
+         || unlikely(e.access & ~e.image->info().access)) {
+          srcStages |= e.image->info().stages;
+          srcAccess |= e.image->info().access;
+          dstStages |= e.stages;
+          dstAccess |= e.access;
+        }
+
+        transitionImageLayout(cmdBuffer, *e.image, e.imageSubresources,
+          e.image->info().stages, e.image->info().access,
+          e.imageLayout, e.stages, e.access, e.discard);
+
+        m_cmd->track(e.image, access);
+      }
+    }
+
+    // If the resource can be accessed in ways that regular barriers
+    // don't handle, emit a global memory barrier to sort it out
+    if (unlikely(srcStages | dstStages)) {
+      accessMemory(cmdBuffer, srcStages, srcAccess, dstStages, dstAccess);
+      needsFlush = true;
+    }
+
+    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && needsFlush)
+      flushBarriers();
+
+    flushImageLayoutTransitions(cmdBuffer);
+  }
+
+
+  void DxvkContext::releaseResources(
+          DxvkCmdBuffer             cmdBuffer,
+          size_t                    count,
+    const DxvkResourceAccess*       batch) {
+    for (size_t i = 0u; i < count; i++) {
+      const auto& e = batch[i];
+
+      if (e.buffer) {
+        accessBuffer(cmdBuffer, *e.buffer, e.bufferOffset, e.bufferSize,
+          e.stages, e.access, e.buffer->info().stages, e.buffer->info().access,
+          DxvkAccessOp::None);
+      } else if (e.image) {
+        if (!e.imageExtent.width) {
+          accessImage(cmdBuffer, *e.image, e.imageSubresources,
+            e.imageLayout, e.stages, e.access, e.imageLayout,
+            e.image->info().stages, e.image->info().access,
+            DxvkAccessOp::None);
+        } else {
+          accessImageRegion(cmdBuffer, *e.image,
+            vk::pickSubresourceLayers(e.imageSubresources, 0u),
+            e.imageOffset, e.imageExtent, e.imageLayout,
+            e.stages, e.access, e.imageLayout,
+            e.image->info().stages, e.image->info().access,
+            DxvkAccessOp::None);
+        }
+      }
+    }
+  }
+
+
+  void DxvkContext::syncResources(
+          DxvkCmdBuffer             cmdBuffer,
+          size_t                    count,
+    const DxvkResourceAccess*       batch,
+          bool                      flushClears) {
+    acquireResources(cmdBuffer, count, batch, flushClears);
+    releaseResources(cmdBuffer, count, batch);
+  }
+
+
   void DxvkContext::accessMemory(
           DxvkCmdBuffer             cmdBuffer,
           VkPipelineStageFlags2     srcStages,
@@ -9355,6 +9520,30 @@ namespace dxvk {
       case DxvkCmdBuffer::SdmaBuffer: return m_sdmaBarriers;
       case DxvkCmdBuffer::SdmaBarriers: return m_sdmaAcquires;
     }
+  }
+
+
+  DxvkCmdBuffer DxvkContext::prepareOutOfOrderTransfer(
+          DxvkCmdBuffer             cmdBuffer,
+          size_t                    accessCount,
+    const DxvkResourceAccess*       accessBatch) {
+    for (size_t i = 0u; i < accessCount; i++) {
+      const auto& e = accessBatch[i];
+
+      DxvkAccess access = (e.access & vk::AccessWriteMask)
+        ? DxvkAccess::Write
+        : DxvkAccess::Read;
+
+      if (e.buffer) {
+        if (!prepareOutOfOrderTransfer(e.buffer, e.bufferOffset, e.bufferSize, access))
+          return DxvkCmdBuffer::ExecBuffer;
+      } else if (e.image) {
+        if (!prepareOutOfOrderTransfer(e.image, access))
+          return DxvkCmdBuffer::ExecBuffer;
+      }
+    }
+
+    return cmdBuffer;
   }
 
 
