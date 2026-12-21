@@ -3845,7 +3845,7 @@ namespace dxvk {
 
     syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
-    auto bufferSlice = buffer->getSliceInfo(bufferOffset, dataSize);
+    auto bufferSlice = buffer->getSliceHandle(bufferOffset, dataSize);
 
     copyImageBufferData<true>(cmdBuffer,
       image, imageSubresource, imageOffset, imageExtent, dstLayout,
@@ -3936,11 +3936,6 @@ namespace dxvk {
     }
 
     Rc<DxvkImageView> imageView = image->createView(imageViewInfo);
-
-    // Transition image to required layout and discard if possible
-    VkImageLayout imageLayout = isDepthStencil
-      ? image->pickLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-      : image->pickLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
     VkPipelineStageFlags stages = isDepthStencil
       ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
