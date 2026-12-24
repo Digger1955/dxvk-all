@@ -1341,14 +1341,17 @@ namespace dxvk {
     // Create image views, etc.
     DxvkMetaMipGenViews mipGenerator(imageView);
 
+    VkImageLayout dstLayout = mipGenerator.getDstView(0u)->getLayout();
+    VkImageLayout srcLayout = mipGenerator.getSrcView(0u)->getLayout();
+
     // Common descriptor set properties that we use to
     // bind the source image view to the fragment shader
     Rc<DxvkSampler> sampler = createBlitSampler(filter);
 
     VkDescriptorImageInfo descriptorImage = { };
     descriptorImage.sampler     = sampler->handle();
-    descriptorImage.imageLayout = srcView->getLayout();
-    
+    descriptorImage.imageLayout = srcLayout;
+
     VkWriteDescriptorSet descriptorWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     descriptorWrite.dstBinding       = 0;
     descriptorWrite.dstArrayElement  = 0;
@@ -1375,7 +1378,7 @@ namespace dxvk {
       VkExtent3D passExtent = mipGenerator.computePassExtent(i);
 
       // Create descriptor set with the current source view
-      descriptorImage.imageView = mipGenerator.srcView->handle();
+      descriptorImage.imageView = mipGenerator.getSrcView(i)->handle();
       descriptorWrite.dstSet = m_descriptorPool->alloc(pipeInfo.layout->getDescriptorSetLayout(0));
       m_cmd->updateDescriptorSets(1, &descriptorWrite);
 
