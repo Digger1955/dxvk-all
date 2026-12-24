@@ -4900,9 +4900,9 @@ namespace dxvk {
     auto bufferHandle = buffer->getSliceHandle(offset, SparseMemoryPageSize * pageCount);
 
     small_vector<DxvkResourceAccess, 2u> accessBatch;
-    accessBatch.emplace_back(*sparse, 0u, sparseSlice.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+    accessBatch.emplace_back(*sparse, 0u, sparseHandle.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
       ToBuffer ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    accessBatch.emplace_back(*buffer, offset, bufferSlice.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+    accessBatch.emplace_back(*buffer, offset, bufferHandle.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
       ToBuffer ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT);
     syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
@@ -4955,7 +4955,7 @@ namespace dxvk {
     small_vector<DxvkResourceAccess, 2u> accessBatch;
     accessBatch.emplace_back(*sparse, sparse->getAvailableSubresources(), transferLayout,
       VK_PIPELINE_STAGE_2_TRANSFER_BIT, ToBuffer ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT, false);
-    accessBatch.emplace_back(*buffer, offset, bufferSlice.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+    accessBatch.emplace_back(*buffer, offset, bufferHandle.size, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
       ToBuffer ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT);
     syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
