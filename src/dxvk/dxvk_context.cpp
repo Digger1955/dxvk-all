@@ -255,15 +255,11 @@ namespace dxvk {
     if (image->info().layout != layout) {
       this->spillRenderPass(true);
 
-      VkImageSubresourceRange subresources = image->getAvailableSubresources();
+      DxvkResourceAccess access(*image, image->getAvailableSubresources(),
+        layout, image->info().stages, image->info().access, false);
 
-      this->prepareImage(image, subresources);
-
-      flushPendingAccesses(*image, subresources, DxvkAccess::Write);
-
-      accessImage(DxvkCmdBuffer::ExecBuffer, *image, subresources,
-        image->info().layout, image->info().stages, 0,
-        layout, image->info().stages, image->info().access, DxvkAccessOp::None);
+      DxvkCmdBuffer cmdBuffer = prepareOutOfOrderTransfer(DxvkCmdBuffer::InitBuffer, 1u, &access);
+      acquireResources(cmdBuffer, 1u, &access);
 
       image->setLayout(layout);
 
@@ -1296,17 +1292,16 @@ namespace dxvk {
           VkPipelineStageFlags      dstStages,
           VkAccessFlags             dstAccess) {
     this->spillRenderPass(true);
-    this->prepareImage(resource, resource->getAvailableSubresources());
 
-    flushPendingAccesses(*resource, resource->getAvailableSubresources(), DxvkAccess::Write);
+    // Image is being prepared for external usage, flush
+    // any and all tracking that we may have involving it.
+    // TODO rework this to fit the acquire/release model.
+    DxvkResourceAccess access(*resource, resource->getAvailableSubresources(),
+      dstLayout, srcStages | dstStages, srcAccess | dstAccess,
+      srcLayout == VK_IMAGE_LAYOUT_UNDEFINED);
 
-    accessImage(DxvkCmdBuffer::ExecBuffer,
-      *resource, resource->getAvailableSubresources(),
-      srcLayout, srcStages, srcAccess,
-      dstLayout, dstStages, dstAccess,
-      DxvkAccessOp::None);
-
-    m_cmd->track(resource, DxvkAccess::Write);
+    DxvkCmdBuffer cmdBuffer = prepareOutOfOrderTransfer(DxvkCmdBuffer::InitBuffer, 1u, &access);
+    acquireResources(cmdBuffer, 1u, &access);
   }
 
 
@@ -1318,8 +1313,6 @@ namespace dxvk {
     
     this->spillRenderPass(true);
     this->invalidateState();
-
-    this->prepareImage(imageView->image(), imageView->imageSubresources());
 
     // Make sure we can both render to and read from the image
     VkFormat viewFormat = imageView->info().format;
@@ -1338,8 +1331,6 @@ namespace dxvk {
       return;
     }
 
-    flushPendingAccesses(*imageView->image(), imageView->imageSubresources(), DxvkAccess::Write);
-
     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
       const char* dstName = imageView->image()->info().debugName;
 
@@ -1350,29 +1341,13 @@ namespace dxvk {
     // Create image views, etc.
     DxvkMetaMipGenViews mipGenerator(imageView);
 
-    VkImageLayout dstLayout = mipGenerator.getDstView(0u)->getLayout();
-    VkImageLayout srcLayout = mipGenerator.getSrcView(0u)->getLayout();
-
-    // If necessary, transition first mip level to the read-only layout
-    addImageLayoutTransition(*imageView->image(),
-      mipGenerator.getTopSubresource(), srcLayout,
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-      VK_ACCESS_2_SHADER_READ_BIT, false);
-
-    addImageLayoutTransition(*imageView->image(),
-      mipGenerator.getAllTargetSubresources(), dstLayout,
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
-
-    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
-    
     // Common descriptor set properties that we use to
     // bind the source image view to the fragment shader
     Rc<DxvkSampler> sampler = createBlitSampler(filter);
 
     VkDescriptorImageInfo descriptorImage = { };
     descriptorImage.sampler     = sampler->handle();
-    descriptorImage.imageLayout = srcLayout;
+    descriptorImage.imageLayout = srcView->getLayout();
     
     VkWriteDescriptorSet descriptorWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     descriptorWrite.dstBinding       = 0;
@@ -1380,17 +1355,7 @@ namespace dxvk {
     descriptorWrite.descriptorCount  = 1;
     descriptorWrite.descriptorType   = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     descriptorWrite.pImageInfo       = &descriptorImage;
-    
-    // Common render pass info
-    VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    attachmentInfo.imageLayout = dstLayout;
-    attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
-    VkRenderingInfo renderingInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-    renderingInfo.colorAttachmentCount = 1;
-    renderingInfo.pColorAttachments = &attachmentInfo;
-    
     // Retrieve a compatible pipeline to use for rendering
     auto resolveMode = filter == VK_FILTER_NEAREST
       ? DxvkMetaBlitResolveMode::FilterNearest
@@ -1403,14 +1368,17 @@ namespace dxvk {
     VkPipelineLayout pipelineLayout = pipeInfo.layout->getPipelineLayout();
 
     for (uint32_t i = 0; i < mipGenerator.getPassCount(); i++) {
+      auto srcView = mipGenerator.getSrcView(i);
+      auto dstView = mipGenerator.getDstView(i);
+
       // Width, height and layer count for the current pass
       VkExtent3D passExtent = mipGenerator.computePassExtent(i);
-      
+
       // Create descriptor set with the current source view
-      descriptorImage.imageView = mipGenerator.getSrcView(i)->handle();
+      descriptorImage.imageView = mipGenerator.srcView->handle();
       descriptorWrite.dstSet = m_descriptorPool->alloc(pipeInfo.layout->getDescriptorSetLayout(0));
       m_cmd->updateDescriptorSets(1, &descriptorWrite);
-      
+
       // Set up viewport and scissor rect
       VkViewport viewport;
       viewport.x        = 0.0f;
@@ -1425,9 +1393,17 @@ namespace dxvk {
       scissor.extent    = { passExtent.width, passExtent.height };
       
       // Set up rendering info
-      attachmentInfo.imageView = mipGenerator.getDstView(i)->handle();
+      VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+      attachmentInfo.imageView = dstView->handle();
+      attachmentInfo.imageLayout = dstView->getLayout();
+      attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      attachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+      VkRenderingInfo renderingInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
       renderingInfo.renderArea = scissor;
       renderingInfo.layerCount = passExtent.depth;
+      renderingInfo.colorAttachmentCount = 1;
+      renderingInfo.pColorAttachments = &attachmentInfo;
       
       // Set up push constants
       DxvkMetaBlitPushConstants pushConstants = { };
@@ -1435,16 +1411,11 @@ namespace dxvk {
       pushConstants.srcCoord1  = { 1.0f, 1.0f, 1.0f };
       pushConstants.layerCount = passExtent.depth;
 
-      if (i) {
-        addImageLayoutTransition(*imageView->image(),
-          mipGenerator.getSourceSubresource(i), dstLayout,
-          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, srcLayout,
-          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_2_SHADER_READ_BIT);
-
-        flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
-      }
+      // Emit per-subresource barriers
+      small_vector<DxvkResourceAccess, 2u> accessBatch;
+      accessBatch.emplace_back(*srcView, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
+      accessBatch.emplace_back(*dstView,  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
+      syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
       m_cmd->cmdBeginRendering(&renderingInfo);
 
@@ -1466,40 +1437,13 @@ namespace dxvk {
       m_cmd->cmdEndRendering();
     }
 
-    // Issue barriers to ensure we can safely access all mip
-    // levels of the image in all ways the image can be used
-    if (srcLayout == dstLayout) {
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *imageView->image(), imageView->imageSubresources(), srcLayout,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-        VK_ACCESS_2_SHADER_READ_BIT,
-        DxvkAccessOp::None);
-    } else {
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *imageView->image(), mipGenerator.getAllSourceSubresources(), srcLayout,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-        VK_ACCESS_2_SHADER_READ_BIT,
-        DxvkAccessOp::None);
-
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *imageView->image(), mipGenerator.getBottomSubresource(), dstLayout,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        DxvkAccessOp::None);
-    }
-
     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
       m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
 
-    m_cmd->track(imageView->image(), DxvkAccess::Write);
     m_cmd->track(std::move(sampler));
   }
-  
-  
+
+
   void DxvkContext::invalidateBuffer(
     const Rc<DxvkBuffer>&           buffer,
           Rc<DxvkResourceAllocation>&& slice) {
@@ -3255,52 +3199,24 @@ namespace dxvk {
     // since they're being used bindlessly.
     this->spillRenderPass(true);
 
-    VkPipelineStageFlags srcStages = 0;
-    VkAccessFlags srcAccess = 0;
+    std::vector<DxvkResourceAccess> accessBatch;
 
     for (auto& r : buffers) {
-      srcStages |= r.first->info().stages;
-      srcAccess |= r.first->info().access;
+      accessBatch.emplace_back(*r.first, 0u, r.first->info().size,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     }
 
     for (auto& r : images) {
-      srcStages |= r.first->info().stages;
-      srcAccess |= r.first->info().access;
-
-      this->prepareImage(r.first, r.first->getAvailableSubresources());
+      accessBatch.emplace_back(*r.first, r.first->getAvailableSubresources(), r.first->info().layout,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, false);
     }
 
-    accessMemory(DxvkCmdBuffer::ExecBuffer, srcStages, srcAccess,
-      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-    flushBarriers();
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
 
     m_cmd->cmdLaunchCuKernel(nvxLaunchInfo);
-
-    for (auto& r : buffers) {
-      VkAccessFlags accessFlags = (r.second.test(DxvkAccess::Read) * VK_ACCESS_SHADER_READ_BIT)
-                                | (r.second.test(DxvkAccess::Write) * VK_ACCESS_SHADER_WRITE_BIT);
-
-      accessBuffer(DxvkCmdBuffer::ExecBuffer,
-        *r.first, 0, r.first->info().size,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        accessFlags, DxvkAccessOp::None);
-
-      m_cmd->track(r.first, r.second.test(DxvkAccess::Write) ? DxvkAccess::Write : DxvkAccess::Read);
-    }
-
-    for (auto& r : images) {
-      VkAccessFlags accessFlags = (r.second.test(DxvkAccess::Read) * VK_ACCESS_SHADER_READ_BIT)
-                                | (r.second.test(DxvkAccess::Write) * VK_ACCESS_SHADER_WRITE_BIT);
-      accessImage(DxvkCmdBuffer::ExecBuffer, *r.first,
-        r.first->getAvailableSubresources(), r.first->info().layout,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, accessFlags, DxvkAccessOp::None);
-
-      m_cmd->track(r.first, r.second.test(DxvkAccess::Write) ? DxvkAccess::Write : DxvkAccess::Read);
-    }
   }
-  
-  
+
+
   void DxvkContext::writeTimestamp(const Rc<DxvkQuery>& query) {
     m_queryManager.writeTimestamp(m_cmd, query);
   }
