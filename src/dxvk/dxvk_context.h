@@ -1574,14 +1574,15 @@ namespace dxvk {
       const Rc<DxvkImage>&            dstImage,
       const Rc<DxvkImage>&            srcImage,
       const VkImageResolve&           region);
-    
+
     void resolveImageRp(
       const Rc<DxvkImage>&            dstImage,
       const Rc<DxvkImage>&            srcImage,
       const VkImageResolve&           region,
             VkFormat                  format,
             VkResolveModeFlagBits     mode,
-            VkResolveModeFlagBits     stencilMode);
+            VkResolveModeFlagBits     stencilMode,
+            bool                      flushClears);
 
     void resolveImageFb(
       const Rc<DxvkImage>&            dstImage,
