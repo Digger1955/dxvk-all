@@ -3440,7 +3440,6 @@ namespace dxvk {
           VkFilter              filter) {
     this->invalidateState();
 
-    bool srcIsDepthStencil = srcView->info().aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     bool dstIsDepthStencil = dstView->info().aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 
     dstView = ensureImageViewCompatibility(dstView, dstIsDepthStencil
@@ -3564,7 +3563,7 @@ namespace dxvk {
     VkDescriptorImageInfo descriptorImage;
     descriptorImage.sampler     = sampler->handle();
     descriptorImage.imageView   = srcView->handle();
-    descriptorImage.imageLayout = srcLayout;
+    descriptorImage.imageLayout = srcView->getLayout();
 
     VkWriteDescriptorSet descriptorWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     descriptorWrite.dstSet           = m_descriptorPool->alloc(pipeInfo.layout->getDescriptorSetLayout(0));
