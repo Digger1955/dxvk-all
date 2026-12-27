@@ -262,20 +262,6 @@ namespace dxvk {
       acquireResources(cmdBuffer, 1u, &access);
 
       image->setLayout(layout);
-
-      for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-        const DxvkAttachment& rt = m_state.om.renderTargets.color[i];
-        if (rt.view != nullptr && rt.view->image() == image) {
-          m_rtLayouts.color[i] = layout;
-        }
-      }
-
-      const DxvkAttachment& ds = m_state.om.renderTargets.depth;
-      if (ds.view != nullptr && ds.view->image() == image) {
-        m_rtLayouts.depth = layout;
-      }
-
-      m_cmd->track(image, DxvkAccess::Write);
     }
   }
 
@@ -421,7 +407,6 @@ namespace dxvk {
       //    will indirectly emit barriers for the given render target.
       // If there is overlap, we need to explicitly transition affected attachments.
       this->spillRenderPass(true);
-      this->prepareImage(imageView->image(), imageView->imageSubresources(), false);
     } else if (!m_state.om.framebufferInfo.isWritable(attachmentIndex, clearAspects)) {
       // We cannot inline clears if the clear aspects are not writable. End the
       // render pass on the next draw to ensure that the image gets cleared.
@@ -1498,15 +1483,17 @@ namespace dxvk {
 
   void DxvkContext::invalidateImage(
     const Rc<DxvkImage>&            image,
-          Rc<DxvkResourceAllocation>&& slice) {
-    invalidateImageWithUsage(image, std::move(slice), DxvkImageUsageInfo());
+          Rc<DxvkResourceAllocation>&& slice,
+          VkImageLayout             layout) {
+    invalidateImageWithUsage(image, std::move(slice), DxvkImageUsageInfo(), layout);
   }
 
 
   void DxvkContext::invalidateImageWithUsage(
     const Rc<DxvkImage>&            image,
           Rc<DxvkResourceAllocation>&& slice,
-    const DxvkImageUsageInfo&       usageInfo) {
+    const DxvkImageUsageInfo&       usageInfo,
+          VkImageLayout             layout) {
     VkImageUsageFlags usage = image->info().usage;
 
     // Invalidate active image descriptors
@@ -1514,8 +1501,6 @@ namespace dxvk {
       m_descriptorState.dirtyViews(image->getShaderStages());
 
     // Ensure that the image is in its default layout before invalidation
-    // and is not being tracked by the render pass layout logic. This does
-    // assume that the new backing storage is also in the default layout.
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
       bool found = false;
 
@@ -1526,17 +1511,26 @@ namespace dxvk {
         m_flags.set(DxvkContextFlag::GpDirtyRenderTargets);
 
         spillRenderPass(true);
-
-        prepareImage(image, image->getAvailableSubresources());
+        flushDeferredClear(*image, image->getAvailableSubresources());
       }
     }
 
-    // If the image has any pending layout transitions, flush them accordingly.
-    // There might be false positives here, but those do not affect correctness.
+    // If there are any pending accesses that may involve
+    // layout transitions, ensure that they are done
     if (resourceHasAccess(*image, image->getAvailableSubresources(), DxvkAccess::Write, DxvkAccessOp::None)) {
       spillRenderPass(true);
-
       flushBarriers();
+    }
+
+    // Ensure that the image is in its default layout
+    if (image->queryLayout(image->getAvailableSubresources()) != image->info().layout) {
+      spillRenderPass(true);
+
+      transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *image,
+        image->getAvailableSubresources(),
+        image->info().stages, image->info().access,
+        image->info().layout, image->info().stages, image->info().access, false);
+      flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
     }
 
     // Actually replace backing storage and make sure to keep the old one alive
@@ -1545,6 +1539,16 @@ namespace dxvk {
 
     if (usageInfo.stableGpuAddress)
       m_common->memoryManager().lockResourceGpuAddress(image->storage());
+
+    // If the image is new and uninitialized, submit a layout transition
+    image->trackLayout(image->getAvailableSubresources(), layout);
+
+    if (layout == VK_IMAGE_LAYOUT_UNDEFINED || layout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+      transitionImageLayout(DxvkCmdBuffer::InitBarriers, *image, image->getAvailableSubresources(),
+        image->info().stages, image->info().access, image->info().layout,
+        image->info().stages, image->info().access, layout == VK_IMAGE_LAYOUT_UNDEFINED);
+      flushImageLayoutTransitions(DxvkCmdBuffer::InitBarriers);
+    }
 
     image->resetTracking();
   }
@@ -1584,27 +1588,23 @@ namespace dxvk {
 
     // Ensure the image is accessible and in its default layout
     this->spillRenderPass(true);
-    this->prepareImage(image, image->getAvailableSubresources());
 
-    flushPendingAccesses(*image, image->getAvailableSubresources(), DxvkAccess::Write);
+    DxvkResourceAccess access(*image, image->getAvailableSubresources(),
+      image->info().layout, image->info().stages, image->info().access, false);
+
+    if (isUsageAndFormatCompatible && usageInfo.layout)
+      access.imageLayout = usageInfo.layout;
+
+    acquireResources(DxvkCmdBuffer::ExecBuffer, 1u, &access);
 
     if (isUsageAndFormatCompatible) {
       // Emit a barrier. If used in internal passes, this function
       // must be called *before* emitting dirty checks there.
-      VkImageLayout oldLayout = image->info().layout;
-      VkImageLayout newLayout = usageInfo.layout ? usageInfo.layout : oldLayout;
-
       image->assignStorageWithUsage(image->storage(), usageInfo);
 
       if (usageInfo.stableGpuAddress)
         m_common->memoryManager().lockResourceGpuAddress(image->storage());
 
-      accessImage(DxvkCmdBuffer::ExecBuffer, *image, image->getAvailableSubresources(),
-        oldLayout, image->info().stages, image->info().access,
-        newLayout, image->info().stages, image->info().access,
-        DxvkAccessOp::None);
-
-      m_cmd->track(image, DxvkAccess::Write);
       return true;
     }
 
@@ -2017,16 +2017,11 @@ namespace dxvk {
     this->spillRenderPass(false);
 
     if (srcLayout != dstLayout) {
-      prepareImage(dstImage, dstSubresources);
-      flushPendingAccesses(*dstImage, dstSubresources, DxvkAccess::Write);
-
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *dstImage, dstSubresources,
-        srcLayout, dstImage->info().stages, dstImage->info().access,
+      DxvkResourceAccess access(*dstImage, dstSubresources,
         dstLayout, dstImage->info().stages, dstImage->info().access,
-        DxvkAccessOp::None);
-      
-      m_cmd->track(dstImage, DxvkAccess::Write);
+        srcLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+
+      acquireResources(DxvkCmdBuffer::ExecBuffer, 1u, &access);
     }
   }
 
@@ -2051,15 +2046,11 @@ namespace dxvk {
       m_device->properties().khrMaintenance7.separateDepthStencilAttachmentAccess;
 
     DxvkColorAttachmentOps colorOp;
-    colorOp.loadOp        = VK_ATTACHMENT_LOAD_OP_LOAD;
-    colorOp.loadLayout    = imageView->image()->info().layout;
-    colorOp.storeLayout   = imageView->image()->info().layout;
+    colorOp.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     
     DxvkDepthAttachmentOps depthOp;
-    depthOp.loadOpD       = VK_ATTACHMENT_LOAD_OP_LOAD;
-    depthOp.loadOpS       = VK_ATTACHMENT_LOAD_OP_LOAD;
-    depthOp.loadLayout    = imageView->image()->info().layout;
-    depthOp.storeLayout   = imageView->image()->info().layout;
+    depthOp.loadOpD = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depthOp.loadOpS = VK_ATTACHMENT_LOAD_OP_LOAD;
 
     if (clearAspects & VK_IMAGE_ASPECT_COLOR_BIT)
       colorOp.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -2084,19 +2075,6 @@ namespace dxvk {
       // Do not fold the clear/discard into the render pass if any of the affected aspects
       // isn't writable. We can only hit this particular path when starting a render pass,
       // so we can safely manipulate load layouts here.
-      int32_t colorIndex = m_state.om.framebufferInfo.getColorAttachmentIndex(attachmentIndex);
-      VkImageLayout renderLayout = m_state.om.framebufferInfo.getAttachment(attachmentIndex).view->getLayout();
-
-      if (colorIndex < 0) {
-        depthOp.loadLayout = m_state.om.renderPassOps.depthOps.loadLayout;
-        depthOp.storeLayout = renderLayout;
-        m_state.om.renderPassOps.depthOps.loadLayout = renderLayout;
-      } else {
-        colorOp.loadLayout = m_state.om.renderPassOps.colorOps[colorIndex].loadLayout;
-        colorOp.storeLayout = renderLayout;
-        m_state.om.renderPassOps.colorOps[colorIndex].loadLayout = renderLayout;
-      }
-
       attachmentIndex = -1;
     }
 
@@ -2105,18 +2083,9 @@ namespace dxvk {
     if (attachmentIndex < 0 && !clearAspects)
       return;
 
-    bool is3D = imageView->image()->info().type == VK_IMAGE_TYPE_3D;
-
-    if ((clearAspects | discardAspects) == imageView->info().aspects && !is3D) {
-      colorOp.loadLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
-      depthOp.loadLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
-    
     if (attachmentIndex < 0) {
       bool useLateClear = m_device->perfHints().renderPassClearFormatBug
         && imageView->info().format != imageView->image()->info().format;
-
-      flushPendingAccesses(*imageView, DxvkAccess::Write);
 
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
         const char* imageName = imageView->image()->info().debugName;
@@ -2125,11 +2094,10 @@ namespace dxvk {
       }
 
       // Set up a temporary render pass to execute the clear
-      VkImageLayout imageLayout = imageView->getLayout();
 
       VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
       attachmentInfo.imageView = imageView->handle();
-      attachmentInfo.imageLayout = imageLayout;
+      attachmentInfo.imageLayout = imageView->getLayout();
       attachmentInfo.clearValue = clearValue;
 
       VkRenderingAttachmentInfo stencilInfo = attachmentInfo;
@@ -2139,9 +2107,6 @@ namespace dxvk {
       VkRenderingInfo renderingInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
       renderingInfo.renderArea.extent = { extent.width, extent.height };
       renderingInfo.layerCount = imageView->info().layerCount;
-
-      VkImageLayout loadLayout;
-      VkImageLayout storeLayout;
 
       VkPipelineStageFlags clearStages = 0;
       VkAccessFlags        clearAccess = 0;
@@ -2158,9 +2123,6 @@ namespace dxvk {
 
         renderingInfo.colorAttachmentCount = 1;
         renderingInfo.pColorAttachments = &attachmentInfo;
-
-        loadLayout = colorOp.loadLayout;
-        storeLayout = colorOp.storeLayout;
       } else {
         clearStages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
                     |  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -2179,14 +2141,11 @@ namespace dxvk {
           stencilInfo.loadOp = depthOp.loadOpS;
           stencilInfo.storeOp = determineClearStoreOp(depthOp.loadOpS);
         }
-
-        loadLayout = depthOp.loadLayout;
-        storeLayout = depthOp.storeLayout;
       }
 
-      addImageLayoutTransition(*imageView->image(), imageView->imageSubresources(),
-        loadLayout, clearStages, 0, imageLayout, clearStages, clearAccess);
-      flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+      DxvkResourceAccess access(*imageView, clearStages, clearAccess,
+        (clearAspects | discardAspects) == imageView->info().aspects);
+      syncResources(DxvkCmdBuffer::ExecBuffer, 1u, &access, false);
 
       m_cmd->cmdBeginRendering(&renderingInfo);
 
@@ -2205,24 +2164,14 @@ namespace dxvk {
 
       m_cmd->cmdEndRendering();
 
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *imageView->image(), imageView->imageSubresources(),
-        imageLayout, clearStages, clearAccess, storeLayout,
-        imageView->image()->info().stages,
-        imageView->image()->info().access, DxvkAccessOp::None);
-
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
         m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
-
-      m_cmd->track(imageView->image(), DxvkAccess::Write);
     } else {
       // Perform the operation when starting the next render pass
       if ((clearAspects | discardAspects) & VK_IMAGE_ASPECT_COLOR_BIT) {
         uint32_t colorIndex = m_state.om.framebufferInfo.getColorAttachmentIndex(attachmentIndex);
 
         m_state.om.renderPassOps.colorOps[colorIndex].loadOp = colorOp.loadOp;
-        if (m_state.om.renderPassOps.colorOps[colorIndex].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD && !is3D)
-          m_state.om.renderPassOps.colorOps[colorIndex].loadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
         m_state.om.renderPassOps.colorOps[colorIndex].clearValue = clearValue.color;
       }
@@ -2235,12 +2184,6 @@ namespace dxvk {
       if ((clearAspects | discardAspects) & VK_IMAGE_ASPECT_STENCIL_BIT) {
         m_state.om.renderPassOps.depthOps.loadOpS = depthOp.loadOpS;
         m_state.om.renderPassOps.depthOps.clearValue.stencil = clearValue.depthStencil.stencil;
-      }
-
-      if ((clearAspects | discardAspects) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-        if (m_state.om.renderPassOps.depthOps.loadOpD != VK_ATTACHMENT_LOAD_OP_LOAD
-         && m_state.om.renderPassOps.depthOps.loadOpS != VK_ATTACHMENT_LOAD_OP_LOAD)
-          m_state.om.renderPassOps.depthOps.loadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       }
     }
   }
@@ -2290,12 +2233,6 @@ namespace dxvk {
     }
 
     m_deferredClears.push_back({ imageView, discardAspects });
-  }
-
-
-  void DxvkContext::preparePostRenderPassClears() {
-    for (const auto& clear : m_deferredClears)
-      prepareImage(clear.imageView->image(), clear.imageView->imageSubresources(), false);
   }
 
 
@@ -2397,20 +2334,6 @@ namespace dxvk {
     }
 
     m_deferredClears.clear();
-  }
-
-
-  void DxvkContext::flushSharedImages() {
-    for (auto i = m_deferredClears.begin(); i != m_deferredClears.end(); ) {
-      if (i->imageView->image()->info().shared) {
-        this->performClear(i->imageView, -1, i->discardAspects, i->clearAspects, i->clearValue);
-        i = m_deferredClears.erase(i);
-      } else {
-        i++;
-      }
-    }
-
-    this->transitionRenderTargetLayouts(true);
   }
 
 
@@ -4189,12 +4112,11 @@ namespace dxvk {
 
     VkPipelineStageFlags clearStages = 0;
     VkAccessFlags clearAccess = 0;
-    VkImageLayout clearLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     // Find out if the render target view is currently bound,
     // so that we can avoid spilling the render pass if it is.
     int32_t attachmentIndex = -1;
-    
+
     if (m_state.om.framebufferInfo.isFullSize(imageView))
       attachmentIndex = m_state.om.framebufferInfo.findAttachment(imageView);
 
@@ -4204,9 +4126,6 @@ namespace dxvk {
     if (attachmentIndex < 0) {
       this->spillRenderPass(true);
 
-      this->prepareImage(imageView->image(), imageView->imageSubresources(), true);
-      this->flushPendingAccesses(*imageView->image(), imageView->imageSubresources(), DxvkAccess::Write);
-
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
         const char* dstName = imageView->image()->info().debugName;
 
@@ -4214,13 +4133,11 @@ namespace dxvk {
           str::format("Clear view (", dstName ? dstName : "unknown", ")").c_str()));
       }
 
-      clearLayout = imageView->getLayout();
-
       VkExtent3D extent = imageView->mipLevelExtent(0);
 
       VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
       attachmentInfo.imageView = imageView->handle();
-      attachmentInfo.imageLayout = clearLayout;
+      attachmentInfo.imageLayout = imageView->getLayout();
       attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       attachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
@@ -4248,9 +4165,8 @@ namespace dxvk {
         renderingInfo.pColorAttachments = &attachmentInfo;
       }
 
-      addImageLayoutTransition(*imageView->image(), imageView->imageSubresources(),
-        clearLayout, clearStages, clearAccess, false);
-      flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+      DxvkResourceAccess access(*imageView, clearStages, clearAccess, false);
+      syncResources(DxvkCmdBuffer::ExecBuffer, 1u, &access);
 
       // We cannot leverage render pass clears
       // because we clear only part of the view
@@ -4260,7 +4176,7 @@ namespace dxvk {
       // that we can actually perform the clear
       this->startRenderPass();
 
-      if (findOverlappingDeferredClear(imageView->image(), imageView->imageSubresources()))
+      if (findOverlappingDeferredClear(*imageView->image(), imageView->imageSubresources()))
         flushClearsInline();
 
       if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -4306,14 +4222,8 @@ namespace dxvk {
     if (attachmentIndex < 0) {
       m_cmd->cmdEndRendering();
 
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *imageView->image(), imageView->imageSubresources(),
-        clearLayout, clearStages, clearAccess, DxvkAccessOp::None);
-
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
         m_cmd->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
-
-      m_cmd->track(imageView->image(), DxvkAccess::Write);
     }
   }
 
@@ -4705,7 +4615,7 @@ namespace dxvk {
       return false;
 
     // Find a pending clear that overlaps with the source image
-    const DxvkDeferredClear* clear = findDeferredClear(srcImage, vk::makeSubresourceRange(srcSubresource));
+    const DxvkDeferredClear* clear = findDeferredClear(*srcImage, vk::makeSubresourceRange(srcSubresource));
 
     if (!clear)
       return false;
@@ -4733,7 +4643,6 @@ namespace dxvk {
 
     auto view = dstImage->createView(viewInfo);
 
-    prepareImage(dstImage, vk::makeSubresourceRange(dstSubresource));
     deferClear(view, srcSubresource.aspectMask, clear->clearValue);
     return true;
   }
@@ -5198,7 +5107,7 @@ namespace dxvk {
       return false;
 
     // Find a pending clear that overlaps with the source image
-    const DxvkDeferredClear* clear = findDeferredClear(srcImage, vk::makeSubresourceRange(region.srcSubresource));
+    const DxvkDeferredClear* clear = findDeferredClear(*srcImage, vk::makeSubresourceRange(region.srcSubresource));
 
     if (!clear)
       return false;
@@ -5227,7 +5136,6 @@ namespace dxvk {
 
     // End current render pass and prepare the destination image
     spillRenderPass(true);
-    prepareImage(dstImage, vk::makeSubresourceRange(region.dstSubresource));
 
     // Create an image view that we can use to perform the clear
     DxvkImageViewKey key = { };
@@ -5283,7 +5191,7 @@ namespace dxvk {
 
     // Otherwise, if any clears are queued up for the source image,
     // that clear operation needs to be performed first.
-    if (findOverlappingDeferredClear(srcImage, vk::makeSubresourceRange(region.srcSubresource)))
+    if (findOverlappingDeferredClear(*srcImage, vk::makeSubresourceRange(region.srcSubresource)))
       flushClearsInline();
 
     // Check whether we're dealing with a color or depth attachment, one
@@ -5471,7 +5379,6 @@ namespace dxvk {
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
         popDebugRegion(util::DxvkDebugLabelType::InternalBarrierControl);
 
-      this->applyRenderTargetLoadLayouts();
       this->flushClears(true);
 
       // Make sure all graphics state gets reapplied on the next draw
@@ -5506,9 +5413,6 @@ namespace dxvk {
         m_state.om.framebufferInfo,
         m_state.om.renderPassOps);
 
-      // Track the final layout of each render target
-      this->applyRenderTargetStoreLayouts();
-
       // Don't discard image contents if we have
       // to spill the current render pass
       this->resetRenderPassOps(
@@ -5540,8 +5444,6 @@ namespace dxvk {
 
       if (suspend)
         m_flags.set(DxvkContextFlag::GpRenderPassSuspended);
-      else
-        this->transitionRenderTargetLayouts(false);
 
       if (m_renderPassBarrierSrc.stages) {
         accessMemory(DxvkCmdBuffer::ExecBuffer,
@@ -5557,9 +5459,6 @@ namespace dxvk {
       // Bind-skip: render pass spill invalidates command buffer context
       m_lastBoundGraphicsPipeline = VK_NULL_HANDLE;
 
-      // Need to process pending clears after resolves
-      preparePostRenderPassClears();
-
       if (!suspend)
         flushClears(false);
 
@@ -5569,27 +5468,19 @@ namespace dxvk {
       // We may end a previously suspended render pass
       if (m_flags.test(DxvkContextFlag::GpRenderPassSuspended)) {
         m_flags.clr(DxvkContextFlag::GpRenderPassSuspended);
-        this->transitionRenderTargetLayouts(false);
         flushBarriers();
       }
 
       // Execute deferred clears if necessary
-      this->flushClears(false);
+      flushClears(false);
     }
   }
 
 
-  void DxvkContext::renderPassEmitInitBarriers(
+  void DxvkContext::acquireRenderTargets(
     const DxvkFramebufferInfo&  framebufferInfo,
     const DxvkRenderPassOps&    ops) {
-    // If any of the involved images are dirty, emit all pending barriers now.
-    // Otherwise, skip this step so that we can more efficiently batch barriers.
-    for (uint32_t i = 0; i < framebufferInfo.numAttachments(); i++) {
-      const auto& attachment = framebufferInfo.getAttachment(i);
-
-      flushPendingAccesses(*attachment.view->image(),
-        attachment.view->imageSubresources(), DxvkAccess::Write);
-    }
+    m_rtAccess.clear();
 
     // Transition all images to the render layout as necessary
     const auto& depthAttachment = framebufferInfo.getDepthTarget();
@@ -5597,58 +5488,45 @@ namespace dxvk {
     if (depthAttachment.view) {
       VkImageLayout layout = depthAttachment.view->getLayout();
 
-      if (layout != ops.depthOps.loadLayout) {
-        VkImageAspectFlags depthAspects = depthAttachment.view->info().aspects;
+      VkPipelineStageFlags2 depthStages =
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      VkAccessFlags2 depthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
 
-        VkPipelineStageFlags2 depthStages =
-          VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-        VkAccessFlags2 depthAccess = VK_ACCESS_2_NONE;
+      if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        depthAccess |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
-        if (((depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) && ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_LOAD)
-         || ((depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) && ops.depthOps.loadOpS == VK_ATTACHMENT_LOAD_OP_LOAD))
-          depthAccess |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-
-
-        if (((depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) && ops.depthOps.loadOpD != VK_ATTACHMENT_LOAD_OP_LOAD)
-         || ((depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) && ops.depthOps.loadOpS != VK_ATTACHMENT_LOAD_OP_LOAD)
-         || (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL))
-          depthAccess |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-        if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-          depthStages |= m_device->getShaderPipelineStages();
-          depthAccess |= VK_ACCESS_2_SHADER_READ_BIT;
-        }
-
-        accessImage(DxvkCmdBuffer::ExecBuffer,
-          *depthAttachment.view->image(),
-          depthAttachment.view->imageSubresources(),
-          ops.depthOps.loadLayout,
-          depthStages, 0, layout,
-          depthStages, depthAccess, DxvkAccessOp::None);
+      if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        depthStages |= m_device->getShaderPipelineStages();
+        depthAccess |= VK_ACCESS_2_SHADER_READ_BIT;
       }
+
+      VkImageAspectFlags preserveAspects = depthAttachment.view->info().aspects;
+
+      if (ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_CLEAR
+       || ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+        preserveAspects &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+
+      if (ops.depthOps.loadOpS == VK_ATTACHMENT_LOAD_OP_CLEAR
+       || ops.depthOps.loadOpS == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+        preserveAspects &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+
+      m_rtAccess.emplace_back(*depthAttachment.view, depthStages, depthAccess, !preserveAspects);
     }
 
     for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
       const auto& colorAttachment = framebufferInfo.getColorTarget(i);
 
       if (colorAttachment.view) {
-        VkImageLayout layout = colorAttachment.view->getLayout();
+        VkAccessFlags2 colorAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                                   | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 
-        if (layout != ops.colorOps[i].loadLayout) {
-          VkAccessFlags2 colorAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        VkPipelineStageFlags2 colorStages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-          if (ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
-            colorAccess |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+        bool discard = ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
+                    || ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
-          accessImage(DxvkCmdBuffer::ExecBuffer,
-            *colorAttachment.view->image(),
-            colorAttachment.view->imageSubresources(),
-            ops.colorOps[i].loadLayout,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0, layout,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            colorAccess, DxvkAccessOp::None);
-        }
+        m_rtAccess.emplace_back(*colorAttachment.view, colorStages, colorAccess, discard);
       }
     }
 
@@ -5656,52 +5534,16 @@ namespace dxvk {
     // even if there are no layout transitions, since we don't
     // track resource usage during render passes.
     flushBarriers();
+
+    // Ignore clears, we should already have processed all of them
+    acquireResources(DxvkCmdBuffer::ExecBuffer, m_rtAccess.size(), m_rtAccess.data(), false);
   }
 
 
-  void DxvkContext::renderPassEmitPostBarriers(
-    const DxvkFramebufferInfo&  framebufferInfo,
-    const DxvkRenderPassOps&    ops) {
-    const auto& depthAttachment = framebufferInfo.getDepthTarget();
+  void DxvkContext::releaseRenderTargets() {
+    releaseResources(DxvkCmdBuffer::ExecBuffer, m_rtAccess.size(), m_rtAccess.data());
 
-    if (depthAttachment.view) {
-      VkImageLayout srcLayout = depthAttachment.view->getLayout();
-      VkAccessFlags2 srcAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-
-      if (srcLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-        srcAccess |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *depthAttachment.view->image(),
-        depthAttachment.view->imageSubresources(), srcLayout,
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-        srcAccess, ops.depthOps.storeLayout,
-        depthAttachment.view->image()->info().stages,
-        depthAttachment.view->image()->info().access,
-        DxvkAccessOp::None);
-    }
-
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-      const auto& colorAttachment = framebufferInfo.getColorTarget(i);
-
-      if (colorAttachment.view) {
-        accessImage(DxvkCmdBuffer::ExecBuffer,
-          *colorAttachment.view->image(),
-          colorAttachment.view->imageSubresources(),
-          colorAttachment.view->getLayout(),
-          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-          ops.colorOps[i].storeLayout,
-          colorAttachment.view->image()->info().stages,
-          colorAttachment.view->image()->info().access,
-          DxvkAccessOp::None);
-      }
-    }
-
-    // Do not flush barriers here. This is intended since
-    // we pre-record them when binding the framebuffer.
+    m_rtAccess.clear();
   }
 
 
@@ -5710,8 +5552,7 @@ namespace dxvk {
     const DxvkRenderPassOps&    ops) {
     const DxvkFramebufferSize fbSize = framebufferInfo.size();
 
-    this->renderPassEmitInitBarriers(framebufferInfo, ops);
-    this->renderPassEmitPostBarriers(framebufferInfo, ops);
+    acquireRenderTargets(framebufferInfo, ops);
 
     m_state.om.attachmentMask.clear();
 
@@ -5928,38 +5769,22 @@ namespace dxvk {
     // End actual rendering command
     m_cmd->cmdEndRendering();
 
-    // If there are pending layout transitions, execute them immediately
-    // since the backend expects images to be in the store layout after
-    // a render pass instance. This is expected to be rare.
-    if (m_execBarriers.hasLayoutTransitions())
-      flushBarriers();
+    // Emit render target barriers
+    releaseRenderTargets();
   }
-  
-  
+
+
   void DxvkContext::resetRenderPassOps(
     const DxvkRenderTargets&    renderTargets,
           DxvkRenderPassOps&    renderPassOps) {
-    if (renderTargets.depth.view) {
-      VkImageLayout layout = renderTargets.depth.view->getLayout();
+    renderPassOps.depthOps = DxvkDepthAttachmentOps {
+      VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD };
 
-      renderPassOps.depthOps = DxvkDepthAttachmentOps {
-        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, layout, layout };
-    } else {
-      renderPassOps.depthOps = DxvkDepthAttachmentOps { };
-    }
-    
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-      if (renderTargets.color[i].view) {
-        VkImageLayout layout = renderTargets.color[i].view->getLayout();
-        renderPassOps.colorOps[i] = DxvkColorAttachmentOps {
-            VK_ATTACHMENT_LOAD_OP_LOAD, layout, layout };
-      } else {
-        renderPassOps.colorOps[i] = DxvkColorAttachmentOps { };
-      }
-    }
+    for (uint32_t i = 0; i < MaxNumRenderTargets; i++)
+      renderPassOps.colorOps[i] = DxvkColorAttachmentOps { VK_ATTACHMENT_LOAD_OP_LOAD };
   }
-  
-  
+
+
   void DxvkContext::startTransformFeedback() {
     if (!m_flags.test(DxvkContextFlag::GpXfbActive)) {
       m_flags.set(DxvkContextFlag::GpXfbActive);
@@ -6648,9 +6473,6 @@ namespace dxvk {
         m_state.om.renderTargets,
         m_state.om.renderPassOps);
 
-      this->updateRenderTargetLayouts(fbInfo,
-        m_state.om.framebufferInfo);
-
       // Update relevant graphics pipeline state
       m_state.gp.state.ms.setSampleCount(fbInfo.getSampleCount());
       m_state.gp.state.rt = fbInfo.getRtInfo();
@@ -6681,193 +6503,46 @@ namespace dxvk {
   }
 
 
-  void DxvkContext::applyRenderTargetLoadLayouts() {
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++)
-      m_state.om.renderPassOps.colorOps[i].loadLayout = m_rtLayouts.color[i];
+  bool DxvkContext::flushDeferredClear(
+    const DxvkImage&              image,
+    const VkImageSubresourceRange& subresources) {
+    if (!(image.info().usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+      return false;
 
-    m_state.om.renderPassOps.depthOps.loadLayout = m_rtLayouts.depth;
-  }
+    size_t srcIndex = 0u;
+    size_t dstIndex = 0u;
 
+    while (srcIndex < m_deferredClears.size()) {
+      auto& entry = m_deferredClears[srcIndex];
 
-  void DxvkContext::applyRenderTargetStoreLayouts() {
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++)
-      m_rtLayouts.color[i] = m_state.om.renderPassOps.colorOps[i].storeLayout;
+      if ((entry.imageView->image() == &image)
+       && ((entry.clearAspects | entry.discardAspects) | subresources.aspectMask)
+       && (vk::checkSubresourceRangeOverlap(entry.imageView->imageSubresources(), subresources))) {
+        performClear(entry.imageView, -1, entry.discardAspects, entry.clearAspects, entry.clearValue);
+        srcIndex += 1u;
+       } else {
+        if (dstIndex < srcIndex)
+          m_deferredClears[dstIndex] = std::move(m_deferredClears[srcIndex]);
 
-    m_rtLayouts.depth = m_state.om.renderPassOps.depthOps.storeLayout;
-  }
-
-
-  void DxvkContext::transitionRenderTargetLayouts(
-          bool                    sharedOnly) {
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-      const DxvkAttachment& color = m_state.om.framebufferInfo.getColorTarget(i);
-
-      if (color.view != nullptr && (!sharedOnly || color.view->image()->info().shared)) {
-        this->transitionColorAttachment(color, m_rtLayouts.color[i]);
-        m_rtLayouts.color[i] = color.view->image()->info().layout;
+        dstIndex += 1u;
+        srcIndex += 1u;
       }
     }
 
-    const DxvkAttachment& depth = m_state.om.framebufferInfo.getDepthTarget();
-
-    if (depth.view != nullptr && (!sharedOnly || depth.view->image()->info().shared)) {
-      this->transitionDepthAttachment(depth, m_rtLayouts.depth);
-      m_rtLayouts.depth = depth.view->image()->info().layout;
-    }
-  }
-
-
-  void DxvkContext::transitionColorAttachment(
-    const DxvkAttachment&         attachment,
-          VkImageLayout           oldLayout) {
-    if (oldLayout != attachment.view->image()->info().layout) {
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *attachment.view->image(),
-        attachment.view->imageSubresources(), oldLayout,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, DxvkAccessOp::None);
-
-      m_cmd->track(attachment.view->image(), DxvkAccess::Write);
-    }
-  }
-
-
-  void DxvkContext::transitionDepthAttachment(
-    const DxvkAttachment&         attachment,
-          VkImageLayout           oldLayout) {
-    if (oldLayout != attachment.view->image()->info().layout) {
-      VkAccessFlags2 access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-
-      if (oldLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-        access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-      accessImage(DxvkCmdBuffer::ExecBuffer,
-        *attachment.view->image(),
-        attachment.view->imageSubresources(), oldLayout,
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-        access, DxvkAccessOp::None);
-
-      m_cmd->track(attachment.view->image(), DxvkAccess::Write);
-    }
-  }
-
-
-  void DxvkContext::updateRenderTargetLayouts(
-    const DxvkFramebufferInfo&    newFb,
-    const DxvkFramebufferInfo&    oldFb) {
-    DxvkRenderTargetLayouts layouts = { };
-
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-      if (newFb.getColorTarget(i).view != nullptr)
-        layouts.color[i] = newFb.getColorTarget(i).view->image()->info().layout;
-    }
-
-    if (newFb.getDepthTarget().view != nullptr)
-      layouts.depth = newFb.getDepthTarget().view->image()->info().layout;
-
-    // Check whether any of the previous attachments have been moved
-    // around or been rebound with a different view. This may help
-    // reduce the number of image layout transitions between passes.
-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-      const DxvkAttachment& oldAttachment = oldFb.getColorTarget(i);
-
-      if (oldAttachment.view != nullptr) {
-        bool found = false;
-
-        for (uint32_t j = 0; j < MaxNumRenderTargets && !found; j++) {
-          const DxvkAttachment& newAttachment = newFb.getColorTarget(j);
-
-          found = newAttachment.view == oldAttachment.view || (newAttachment.view != nullptr
-            && newAttachment.view->image()        == oldAttachment.view->image()
-            && newAttachment.view->subresources() == oldAttachment.view->subresources());
-
-          if (found)
-            layouts.color[j] = m_rtLayouts.color[i];
-        }
-
-        if (!found && m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
-          this->transitionColorAttachment(oldAttachment, m_rtLayouts.color[i]);
-      }
-    }
-
-    const DxvkAttachment& oldAttachment = oldFb.getDepthTarget();
-
-    if (oldAttachment.view != nullptr) {
-      const DxvkAttachment& newAttachment = newFb.getDepthTarget();
-
-      bool found = newAttachment.view == oldAttachment.view || (newAttachment.view != nullptr
-        && newAttachment.view->image()        == oldAttachment.view->image()
-        && newAttachment.view->subresources() == oldAttachment.view->subresources());
-
-      if (found)
-        layouts.depth = m_rtLayouts.depth;
-      else if (m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
-        this->transitionDepthAttachment(oldAttachment, m_rtLayouts.depth);
-    }
-
-    m_rtLayouts = layouts;
-  }
-  
-  
-  void DxvkContext::prepareImage(
-    const Rc<DxvkImage>&          image,
-    const VkImageSubresourceRange& subresources,
-          bool                    flushClears) {
-    // Images that can't be used as attachments are always in their
-    // default layout, so we don't have to do anything in this case
-    if (!(image->info().usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
-      return;
-
-    // Flush clears if there are any that affect the image. We need
-    // to check all subresources here, not just the ones to be used.
-    if (flushClears && findOverlappingDeferredClear(image, image->getAvailableSubresources()))
-      this->spillRenderPass(false);
-
-    // If the image is not in its defaul layout due to per-subresource
-    // tracking, make sure that it is.
-    transitionImageLayout(DxvkCmdBuffer::ExecBuffer,
-      *image, subresources, image->info().stages, image->info().access,
-      image->info().layout, image->info().stages, image->info().access, false);
-    flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
-
-    // All images are in their default layout for suspended passes
-    if (!m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
-      return;
-
-    // 3D images require special care because they only have one
-    // layer, but views may address individual 2D slices as layers
-    bool is3D = image->info().type == VK_IMAGE_TYPE_3D;
-
-    // Transition any attachment with overlapping subresources
-    if (image->info().usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
-      for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
-        const DxvkAttachment& attachment = m_state.om.framebufferInfo.getColorTarget(i);
-
-        if (attachment.view != nullptr && attachment.view->image() == image
-         && (is3D || vk::checkSubresourceRangeOverlap(attachment.view->imageSubresources(), subresources))) {
-          this->transitionColorAttachment(attachment, m_rtLayouts.color[i]);
-          m_rtLayouts.color[i] = image->info().layout;
-        }
-      }
+    if (dstIndex < srcIndex) {
+      m_deferredClears.resize(dstIndex);
+      return true;
     } else {
-      const DxvkAttachment& attachment = m_state.om.framebufferInfo.getDepthTarget();
-
-      if (attachment.view != nullptr && attachment.view->image() == image
-       && (is3D || vk::checkSubresourceRangeOverlap(attachment.view->imageSubresources(), subresources))) {
-        this->transitionDepthAttachment(attachment, m_rtLayouts.depth);
-        m_rtLayouts.depth = image->info().layout;
-      }
+      return false;
     }
   }
 
 
   DxvkDeferredClear* DxvkContext::findDeferredClear(
-    const Rc<DxvkImage>&          image,
+    const DxvkImage&              image,
     const VkImageSubresourceRange& subresources) {
     for (auto& entry : m_deferredClears) {
-      if ((entry.imageView->image() == image.ptr()) && ((subresources.aspectMask & entry.clearAspects) == subresources.aspectMask)
+      if ((entry.imageView->image() == &image) && ((subresources.aspectMask & entry.clearAspects) == subresources.aspectMask)
        && (vk::checkSubresourceRangeSuperset(entry.imageView->imageSubresources(), subresources)))
         return &entry;
     }
@@ -6877,10 +6552,10 @@ namespace dxvk {
 
 
   DxvkDeferredClear* DxvkContext::findOverlappingDeferredClear(
-    const Rc<DxvkImage>&          image,
+   const DxvkImage&              image,
     const VkImageSubresourceRange& subresources) {
     for (auto& entry : m_deferredClears) {
-      if ((entry.imageView->image() == image.ptr())
+      if ((entry.imageView->image() == &image)
        && ((entry.clearAspects | entry.discardAspects) | subresources.aspectMask)
        && (vk::checkSubresourceRangeOverlap(entry.imageView->imageSubresources(), subresources)))
         return &entry;
@@ -7974,6 +7649,8 @@ namespace dxvk {
       const auto& info = imageInfos[i];
       auto oldStorage = info.image->storage();
 
+      VkImageLayout finalLayout = info.usageInfo.layout ? info.usageInfo.layout : info.image->info().layout;
+
       DxvkResourceImageInfo dstInfo = info.storage->getImageInfo();
       DxvkResourceImageInfo srcInfo = oldStorage->getImageInfo();
 
@@ -8031,7 +7708,7 @@ namespace dxvk {
               dstBarrier.dstStageMask = info.image->info().stages;
               dstBarrier.dstAccessMask = info.image->info().access;
               dstBarrier.oldLayout = info.image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-              dstBarrier.newLayout = info.image->info().layout;
+              dstBarrier.newLayout = finalLayout;
               dstBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
               dstBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
               dstBarrier.image = info.storage->getImageInfo().image;
@@ -8056,7 +7733,7 @@ namespace dxvk {
       copy.regionCount = imageRegions.size();
       copy.pRegions = imageRegions.data();
 
-      invalidateImageWithUsage(info.image, Rc<DxvkResourceAllocation>(info.storage), info.usageInfo);
+      invalidateImageWithUsage(info.image, Rc<DxvkResourceAllocation>(info.storage), info.usageInfo, finalLayout);
 
       m_cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copy);
       m_cmd->track(info.image, DxvkAccess::Move);
@@ -8315,7 +7992,7 @@ namespace dxvk {
 
   void DxvkContext::endCurrentCommands() {
     this->spillRenderPass(true);
-    this->flushSharedImages();
+    this->restoreSharedImageLayouts();
 
     m_sdmaAcquires.finalize(m_cmd);
     m_sdmaBarriers.finalize(m_cmd);
@@ -8472,6 +8149,22 @@ namespace dxvk {
   }
 
 
+  void DxvkContext::restoreSharedImageLayouts() {
+    if (!m_sharedImages.empty()) {
+      small_vector<DxvkResourceAccess, 16u> accessBatch;
+
+      for (const auto& image : m_sharedImages) {
+        accessBatch.emplace_back(*image, image->getAvailableSubresources(),
+          image->info().layout, image->info().stages, image->info().access, false);
+      }
+
+      acquireResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
+
+      m_sharedImages.clear();
+    }
+  }
+
+
   void DxvkContext::transitionImageLayout(
           DxvkCmdBuffer             cmdBuffer,
           DxvkImage&                image,
@@ -8528,6 +8221,11 @@ namespace dxvk {
         dstLayout, dstStages, dstAccess);
     }
 
+    if (dstLayout != image.info().layout && image.info().shared) {
+      if (std::find(m_sharedImages.begin(), m_sharedImages.end(), &image) == m_sharedImages.end())
+        m_sharedImages.emplace_back(&image);
+    }
+
     image.trackLayout(subresources, dstLayout);
   }
 
@@ -8581,8 +8279,8 @@ namespace dxvk {
       } else if (e.image) {
         // Ensure that images are not affected by legacy
         // layout tracking, and have no pending clears etc.
-        if (cmdBuffer == DxvkCmdBuffer::ExecBuffer)
-          prepareImage(e.image, e.imageSubresources, flushClears);
+        if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && flushClears)
+          needsFlush = flushDeferredClear(*e.image, e.image->getAvailableSubresources());
 
         if (!needsFlush) {
           if (!e.imageExtent.width) {

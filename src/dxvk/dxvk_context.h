@@ -951,8 +951,9 @@ namespace dxvk {
      */
     void invalidateImage(
       const Rc<DxvkImage>&            image,
-            Rc<DxvkResourceAllocation>&& slice);
-    
+            Rc<DxvkResourceAllocation>&& slice,
+            VkImageLayout             layout);
+
     /**
      * \brief Invalidates image content and add usage flag
      *
@@ -960,11 +961,13 @@ namespace dxvk {
      * \param [in] buffer The buffer to invalidate
      * \param [in] slice New buffer slice
      * \param [in] usageInfo Added usage info
+     * \param [in] layout Initial layout of the new storage
      */
     void invalidateImageWithUsage(
       const Rc<DxvkImage>&            image,
             Rc<DxvkResourceAllocation>&& slice,
-      const DxvkImageUsageInfo&       usageInfo);
+      const DxvkImageUsageInfo&       usageInfo,
+            VkImageLayout             layout);
 
     /**
      * \brief Ensures that an image supports the given usage
@@ -1365,7 +1368,7 @@ namespace dxvk {
     void setDebugName(const Rc<DxvkPagedResource>& resource, const char* name);
 
   private:
-    
+
     Rc<DxvkDevice>          m_device;
     DxvkObjects*            m_common;
 
@@ -1391,12 +1394,12 @@ namespace dxvk {
     DxvkBarrierTracker      m_barrierTracker;
     DxvkBarrierControlFlags m_barrierControl;
 
+    small_vector<DxvkResourceAccess, MaxNumRenderTargets + 1u> m_rtAccess;
+
     DxvkGpuQueryManager     m_queryManager;
 
     DxvkGlobalPipelineBarrier m_renderPassBarrierSrc = { };
     DxvkGlobalPipelineBarrier m_renderPassBarrierDst = { };
-
-    DxvkRenderTargetLayouts m_rtLayouts = { };
 
     std::vector<DxvkDeferredClear> m_deferredClears;
     std::array<DxvkDeferredResolve, MaxNumRenderTargets + 1u> m_deferredResolves = { };
@@ -1413,6 +1416,8 @@ namespace dxvk {
     std::vector<VkImageMemoryBarrier2> m_imageLayoutTransitions;
 
     std::vector<util::DxvkDebugLabel> m_debugLabelStack;
+
+    std::vector<Rc<DxvkImage>> m_sharedImages;
 
     Rc<DxvkLatencyTracker>  m_latencyTracker;
     uint64_t                m_latencyFrameId = 0u;
@@ -1638,8 +1643,6 @@ namespace dxvk {
       const Rc<DxvkImageView>&        imageView,
             VkImageAspectFlags        discardAspects);
 
-    void preparePostRenderPassClears();
-
     void hoistInlineClear(
             DxvkDeferredClear&        clear,
             VkRenderingAttachmentInfo& attachment,
@@ -1649,8 +1652,6 @@ namespace dxvk {
 
     void flushClears(
             bool                      useRenderPass);
-
-    void flushSharedImages();
 
     void flushRenderPassDiscards();
 
@@ -1667,13 +1668,11 @@ namespace dxvk {
     void startRenderPass();
     void spillRenderPass(bool suspend);
     
-    void renderPassEmitInitBarriers(
+    void acquireRenderTargets(
       const DxvkFramebufferInfo&  framebufferInfo,
       const DxvkRenderPassOps&    ops);
 
-    void renderPassEmitPostBarriers(
-      const DxvkFramebufferInfo&  framebufferInfo,
-      const DxvkRenderPassOps&    ops);
+    void releaseRenderTargets();
 
     void renderPassBindFramebuffer(
       const DxvkFramebufferInfo&  framebufferInfo,
@@ -1721,36 +1720,16 @@ namespace dxvk {
 
     void updateRenderTargets(bool isDraw = false);
 
-    void applyRenderTargetLoadLayouts();
-
-    void applyRenderTargetStoreLayouts();
-
-    void transitionRenderTargetLayouts(
-            bool                    sharedOnly);
-
-    void transitionColorAttachment(
-      const DxvkAttachment&         attachment,
-            VkImageLayout           oldLayout);
-
-    void transitionDepthAttachment(
-      const DxvkAttachment&         attachment,
-            VkImageLayout           oldLayout);
-
-    void updateRenderTargetLayouts(
-      const DxvkFramebufferInfo&    newFb,
-      const DxvkFramebufferInfo&    oldFb);
-
-    void prepareImage(
-      const Rc<DxvkImage>&          image,
-      const VkImageSubresourceRange& subresources,
-            bool                    flushClears = true);
+    bool flushDeferredClear(
+      const DxvkImage&              image,
+      const VkImageSubresourceRange& subresources);
 
     DxvkDeferredClear* findDeferredClear(
-      const Rc<DxvkImage>&          image,
+      const DxvkImage&              image,
       const VkImageSubresourceRange& subresources);
 
     DxvkDeferredClear* findOverlappingDeferredClear(
-      const Rc<DxvkImage>&          image,
+      const DxvkImage&              image,
       const VkImageSubresourceRange& subresources);
 
     bool updateIndexBufferBinding();
@@ -1903,6 +1882,8 @@ namespace dxvk {
             VkImageLayout             dstLayout,
             VkPipelineStageFlags2     dstStages,
             VkAccessFlags2            dstAccess);
+
+    void restoreSharedImageLayouts();
 
     void transitionImageLayout(
             DxvkCmdBuffer             cmdBuffer,
