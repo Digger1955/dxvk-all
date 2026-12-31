@@ -832,44 +832,24 @@ namespace dxvk {
             VkAccessFlags             dstAccess);
 
     /**
-     * \brief Emits buffer barrier
+     * \brief Acquires an external used resource
      *
-     * Can be used to transition foreign resources
-     * into a state that DXVK can work with.
-     * \param [in] resource Buffer resource
-     * \param [in] srcStages Source pipeline stages
-     * \param [in] srcAccess Source access
-     * \param [in] dstStages Destination pipeline stages
-     * \param [in] dstAccess Destination access
+     * \param [in] resource Resource to acquire
+     * \param [in] layout External image layout
      */
-    void emitBufferBarrier(
-      const Rc<DxvkBuffer>&           resource,
-            VkPipelineStageFlags      srcStages,
-            VkAccessFlags             srcAccess,
-            VkPipelineStageFlags      dstStages,
-            VkAccessFlags             dstAccess);
+    void acquireExternalResource(
+      const Rc<DxvkPagedResource>&    resource,
+            VkImageLayout             layout);
 
     /**
-     * \brief Emits image barrier
+     * \brief Releases an external used resource
      *
-     * Can be used to transition foreign resources
-     * into a state that DXVK can work with.
-     * \param [in] resource Image resource
-     * \param [in] srcLayout Current image layout
-     * \param [in] srcStages Source pipeline stages
-     * \param [in] srcAccess Source access
-     * \param [in] dstLayout New image layout
-     * \param [in] dstStages Destination pipeline stages
-     * \param [in] dstAccess Destination access
+     * \param [in] resource Resource to release
+     * \param [in] layout External image layout
      */
-    void emitImageBarrier(
-      const Rc<DxvkImage>&            resource,
-            VkImageLayout             srcLayout,
-            VkPipelineStageFlags      srcStages,
-            VkAccessFlags             srcAccess,
-            VkImageLayout             dstLayout,
-            VkPipelineStageFlags      dstStages,
-            VkAccessFlags             dstAccess);
+    void releaseExternalResource(
+      const Rc<DxvkPagedResource>&    resource,
+            VkImageLayout             layout);
 
     /**
      * \brief Generates mip maps
@@ -1417,7 +1397,7 @@ namespace dxvk {
 
     std::vector<util::DxvkDebugLabel> m_debugLabelStack;
 
-    std::vector<Rc<DxvkImage>> m_sharedImages;
+    std::vector<Rc<DxvkImage>> m_nonDefaultLayoutImages;
 
     Rc<DxvkLatencyTracker>  m_latencyTracker;
     uint64_t                m_latencyFrameId = 0u;
@@ -1743,7 +1723,7 @@ namespace dxvk {
     template<VkPipelineBindPoint BindPoint>
     void updatePushConstants();
     
-    template<bool Resolve = true>
+    template<bool Indirect, bool Resolve = true>
     bool commitComputeState();
     
     template<bool Indexed, bool Indirect, bool Resolve = true>
@@ -1753,6 +1733,7 @@ namespace dxvk {
     bool checkResourceHazards(
       const DxvkPipelineBindings*     layout);
 
+    template<bool Indirect>
     bool checkComputeHazards();
 
     template<bool Indexed, bool Indirect>
@@ -1883,7 +1864,27 @@ namespace dxvk {
             VkPipelineStageFlags2     dstStages,
             VkAccessFlags2            dstAccess);
 
-    void restoreSharedImageLayouts();
+    void trackNonDefaultImageLayout(
+            DxvkImage&                image);
+
+    bool overlapsRenderTarget(
+            DxvkImage&                image,
+      const VkImageSubresourceRange&  subresources);
+
+    bool restoreImageLayout(
+            DxvkImage&                image,
+      const VkImageSubresourceRange&  subresources,
+            bool                      keepAttachments);
+
+    template<typename Pred>
+    void restoreImageLayouts(
+      const Pred&                     pred,
+            bool                      keepAttachments);
+
+    void prepareShaderReadableImages(
+            bool                      renderPass);
+
+    void prepareSharedImages();
 
     void transitionImageLayout(
             DxvkCmdBuffer             cmdBuffer,
@@ -2045,32 +2046,6 @@ namespace dxvk {
 
     void accessDrawCountBuffer(
             VkDeviceSize              offset);
-
-    void flushPendingAccesses(
-            DxvkBuffer&               buffer,
-            VkDeviceSize              offset,
-            VkDeviceSize              size,
-            DxvkAccess                access);
-
-    void flushPendingAccesses(
-            DxvkBufferView&           bufferView,
-            DxvkAccess                access);
-
-    void flushPendingAccesses(
-            DxvkImage&                image,
-      const VkImageSubresourceRange&  subresources,
-            DxvkAccess                access);
-
-    void flushPendingAccesses(
-            DxvkImage&                image,
-      const VkImageSubresourceLayers& subresources,
-            VkOffset3D                offset,
-            VkExtent3D                extent,
-            DxvkAccess                access);
-
-    void flushPendingAccesses(
-            DxvkImageView&            imageView,
-            DxvkAccess                access);
 
     void flushBarriers();
 
