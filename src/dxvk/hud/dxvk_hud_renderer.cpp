@@ -404,7 +404,6 @@ namespace dxvk::hud {
     depInfo.pImageMemoryBarriers = &imageBarrier;
 
     ctx.cmd->cmdPipelineBarrier(DxvkCmdBuffer::InitBuffer, &depInfo);
-    m_fontTexture->trackInitialization(imageBarrier.subresourceRange);
 
     VkBufferCopy2 bufferRegion = { VK_STRUCTURE_TYPE_BUFFER_COPY_2 };
     bufferRegion.srcOffset = uploadSlice.offset;
@@ -459,6 +458,8 @@ namespace dxvk::hud {
     depInfo.pImageMemoryBarriers = &imageBarrier;
 
     ctx.cmd->cmdPipelineBarrier(DxvkCmdBuffer::InitBuffer, &depInfo);
+
+    m_fontTexture->trackLayout(m_fontTexture->getAvailableSubresources(), m_fontTexture->info().layout);
 
     ctx.cmd->track(uploadBuffer, DxvkAccess::Read);
     ctx.cmd->track(m_fontBuffer, DxvkAccess::Write);

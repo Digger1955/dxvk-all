@@ -1178,9 +1178,12 @@ namespace dxvk {
 
       m_cmd->track(image, DxvkAccess::Write);
     }
+
+    // The image will be in its default layout after this
+    image->trackLayout(image->getAvailableSubresources(), image->info().layout);
   }
-  
-  
+
+
   void DxvkContext::initSparseImage(
     const Rc<DxvkImage>&            image) {
     auto vk = m_device->vkd();
@@ -1224,6 +1227,8 @@ namespace dxvk {
     // Perform initial layout transition
     accessImage(DxvkCmdBuffer::InitBuffer, *image, image->getAvailableSubresources(),
       VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, 0, DxvkAccessOp::None);
+
+    image->trackLayout(image->getAvailableSubresources(), image->info().layout);
 
     m_cmd->track(image, DxvkAccess::Write);
   }
@@ -5369,6 +5374,8 @@ namespace dxvk {
     accessImageTransfer(*image, image->getAvailableSubresources(), transferLayout,
       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
+    image->trackLayout(image->getAvailableSubresources(), image->info().layout);
+
     m_cmd->track(source, DxvkAccess::Read);
     m_cmd->track(image, DxvkAccess::Write);
   }
@@ -5479,7 +5486,7 @@ namespace dxvk {
 
   void DxvkContext::acquireRenderTargets(
     const DxvkFramebufferInfo&  framebufferInfo,
-    const DxvkRenderPassOps&    ops) {
+          DxvkRenderPassOps&    ops) {
     m_rtAccess.clear();
 
     // Transition all images to the render layout as necessary
@@ -5499,6 +5506,15 @@ namespace dxvk {
       if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
         depthStages |= m_device->getShaderPipelineStages();
         depthAccess |= VK_ACCESS_2_SHADER_READ_BIT;
+      }
+
+      VkImageLayout currentLayout = depthAttachment.view->image()->queryLayout(depthAttachment.view->imageSubresources());
+
+      if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        if (ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_LOAD)
+          ops.depthOps.loadOpD = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (ops.depthOps.loadOpS == VK_ATTACHMENT_LOAD_OP_LOAD)
+          ops.depthOps.loadOpS = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       }
 
       VkImageAspectFlags preserveAspects = depthAttachment.view->info().aspects;
@@ -5522,6 +5538,11 @@ namespace dxvk {
                                    | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 
         VkPipelineStageFlags2 colorStages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+        VkImageLayout currentLayout = colorAttachment.view->image()->queryLayout(colorAttachment.view->imageSubresources());
+
+        if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED && ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+          ops.colorOps[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
         bool discard = ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
                     || ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -5549,7 +5570,7 @@ namespace dxvk {
 
   void DxvkContext::renderPassBindFramebuffer(
     const DxvkFramebufferInfo&  framebufferInfo,
-    const DxvkRenderPassOps&    ops) {
+          DxvkRenderPassOps&    ops) {
     const DxvkFramebufferSize fbSize = framebufferInfo.size();
 
     acquireRenderTargets(framebufferInfo, ops);
@@ -8090,9 +8111,6 @@ namespace dxvk {
     if (srcLayout == dstLayout && srcStages == dstStages)
       return;
 
-    if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED || srcLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
-      image.trackInitialization(subresources);
-
     auto& barrier = m_imageLayoutTransitions.emplace_back();
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     barrier.srcStageMask = srcStages;
@@ -8437,9 +8455,6 @@ namespace dxvk {
           DxvkAccessOp              accessOp) {
     auto& batch = getBarrierBatch(cmdBuffer);
 
-    if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED || srcLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
-      image.trackInitialization(subresources);
-
     VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
     barrier.srcStageMask = srcStages;
     barrier.srcAccessMask = srcAccess;
@@ -8586,9 +8601,6 @@ namespace dxvk {
           VkAccessFlags2            srcAccess) {
     auto& transferBatch = getBarrierBatch(DxvkCmdBuffer::SdmaBuffer);
     auto& graphicsBatch = getBarrierBatch(DxvkCmdBuffer::InitBarriers);
-
-    if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED || srcLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
-      image.trackInitialization(subresources);
 
     if (m_device->hasDedicatedTransferQueue()) {
       VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
